@@ -1,5 +1,14 @@
 // Faster exact drop-in for makefun-diff 1.0.0: identical output, typed-array Myers with integer-interned lines.
 const KEEP='=',DELETE='-',INSERT='+',CONTEXT=3,FORMAT='makefun-diff/1';
+const WASM_B64='AGFzbQEAAAABCgFgBn9/f39/fwADAgEABQMBABAHEQIDbWVtAgAHZm9yd2FyZAAACsEHAb4HARV/QX8hBkF/IQcCQANAIAZBAWogAU4NASAHQQFqIANODQEgACAGQQFqQQRsaigCACACIAdBAWpBBGxqKAIARw0BIAZBAWohBiAHQQFqIQcMAAsLIAQgBjYCAEF/IRQgBkEBaiABTiAHQQFqIANOcQRAQQAhFEEAIRULAkBBASEIA0AgCCAFSg0BIBRBAE4NASAIQQJsQQFqIQogBCAIQQFqIAhBAWpsQQRsaiEWPwBBgIAEbCEXIBYgF0sEQCAWIBdrQf///wdqQYCABG5AABoLIAQgCCAIbEEEbGohEiAEIAhBAWsgCEEBa2xBBGxqIRNBACAIayEJIBMoAgAhDiAOQYCAgIB+SiAOIAhqIANIcQRAIA4hDyAPIAhqIRACQANAIA9BAWogAU4NASAQQQFqIANODQEgACAPQQFqQQRsaigCACACIBBBAWpBBGxqKAIARw0BIA9BAWohDyAQQQFqIRAMAAsLIBIgDzYCACAPQQFqIAFOIBBBAWogA05xBEAgCCEUQQAgCGshFQwDCwUgEkGAgICAfDYCAAsgEyAKQQNrQQRsaigCACENIA1BgICAgH5KIA1BAWogAUhxBEAgDUEBaiEPIA8gCGshEAJAA0AgD0EBaiABTg0BIBBBAWogA04NASAAIA9BAWpBBGxqKAIAIAIgEEEBakEEbGooAgBHDQEgD0EBaiEPIBBBAWohEAwACwsgEiAKQQFrQQRsaiAPNgIAIA9BAWogAU4gEEEBaiADTnEEQCAIIRQgCCEVDAMLBSASIApBAWtBBGxqQYCAgIB8NgIAC0ECIAhrIQkgEkEIaiERQQAhCwJAA0AgCSAIQQJrSg0BIBMgC0EEbGooAgAhDSATIAtBAmpBBGxqKAIAIQ4gDUGAgICAfkwgDUEBaiABTnIgDkGAgICAfkwgDiAJayADTnJxBEAgEUGAgICAfDYCAAUgDUEBakGBgICAeCANQYCAgIB+SiANQQFqIAFIcRshDyAOQYGAgIB4IA5BgICAgH5KIA4gCWsgA0hxGyEYIA8gGCAPIBhOGyEPIA8gCWshEAJAA0AgD0EBaiABTg0BIBBBAWogA04NASAAIA9BAWpBBGxqKAIAIAIgEEEBakEEbGooAgBHDQEgD0EBaiEPIBBBAWohEAwACwsgESAPNgIAIA9BAWogAU4gEEEBaiADTnEEQCAIIRQgCSEVDAULCyAJQQJqIQkgC0ECaiELIBFBCGohEQwACwsgCEEBaiEIDAALC0EAIBQ2AgBBBCAVNgIACw==';
+let _wasmMod=null;
+function wasmMod(){
+  if(_wasmMod)return _wasmMod;
+  const bin=Buffer.from(WASM_B64,'base64');
+  const mod=new WebAssembly.Instance(new WebAssembly.Module(bin));
+  _wasmMod=mod.exports;
+  return _wasmMod;
+}
 
 // Split into lines without copying newline bytes; newline presence tracked separately.
 function tokenize(text){
@@ -25,48 +34,39 @@ function editRuns(aid,bid){
   if(aLen===0)return[{kind:INSERT,count:bLen}];
   if(bLen===0)return[{kind:DELETE,count:aLen}];
   const maxEdit=aLen+bLen;
-  const store=[];
-  let x0=-1,y0=-1;
-  while(x0+1<aLen&&y0+1<bLen&&aid[x0+1]===bid[y0+1]){x0++;y0++;}
-  const d0=new Int32Array(1);d0[0]=x0;store.push(d0);
-  if(x0+1>=aLen&&y0+1>=bLen)return[{kind:KEEP,count:x0+1}];
-  let finalD=-1,finalK=0;
-  const NEG=-1073741824;
-  outer:
-  for(let d=1;d<=maxEdit;d++){
-    const width=2*d+1;
-    const cur=new Int32Array(width);
-    const prev=store[d-1];
-    const pw=width-2;
-    for(let k=-d;k<=d;k+=2){
-      const iRem=k+d-2,iAdd=k+d;
-      const rem=(iRem>=0&&iRem<pw)?prev[iRem]:NEG;
-      const add=(iAdd>=0&&iAdd<pw)?prev[iAdd]:NEG;
-      // sentinel NEG fails both liveness checks: NEG+1<aLen false-guard via NEG marker
-      const canRemove=rem>NEG/2&&rem+1<aLen;
-      const canAdd=add>NEG/2&&add-k<bLen;
-      if(!canRemove&&!canAdd){cur[k+d]=NEG;continue;}
-      const byDel=canRemove?rem+1:-2147483647;
-      const byIns=canAdd?add:-2147483647;
-      let x;
-      if(byDel>=byIns)x=rem+1;else x=add;
-      let y=x-k;
-      while(x+1<aLen&&y+1<bLen&&aid[x+1]===bid[y+1]){x++;y++;}
-      cur[k+d]=x;
-      if(x+1>=aLen&&y+1>=bLen){finalD=d;finalK=k;store.push(cur);break outer;}
-    }
-    if(finalD<0)store.push(cur);
-  }
+  // Fallback for degenerate inputs where worst-case store would be huge:
+  // realistic diffs have D well under 0.5*maxEdit; if even a generous cap is big, use JS.
+  const aidBase0=64;
+  const bidBase0=aidBase0+aLen*4;
+  const storeBase0=(bidBase0+bLen*4+15)&~15;
+  if(storeBase0+(12001*12001*4)>700*1024*1024&&maxEdit>24000)return editRunsJS(aid,bid);
+  const mod=wasmMod();
+  const aidBase=64;
+  const bidBase=aidBase+aLen*4;
+  const storeBase=(bidBase+bLen*4+15)&~15;
+  const mem=mod.mem;
+  // worst-case bytes for store: (maxEdit+1)^2 ints is far too much; grow adaptively in wasm.
+  // ensure inputs fit: initial 16 pages = 1MB; grow here if inputs exceed
+  const inputBytes=storeBase+4;
+  const have=mem.buffer.byteLength;
+  if(inputBytes>have)mem.grow(Math.ceil((inputBytes-have)/65536));
+  let buf=new Int32Array(mem.buffer);
+  for(let i=0;i<aLen;i++)buf[(aidBase>>2)+i]=aid[i];
+  for(let i=0;i<bLen;i++)buf[(bidBase>>2)+i]=bid[i];
+  mod.forward(aidBase,aLen,bidBase,bLen,storeBase,maxEdit);
+  buf=new Int32Array(mem.buffer);
+  const finalD=buf[0],finalK=buf[1];
   if(finalD<0)throw new Error('search ended without reaching both ends');
+  const si=storeBase>>2;
   const rev=[];
   let d=finalD,k=finalK;
-  let x=store[d][k+d];
+  let x=buf[si+d*d+k+d];
   while(d>0){
-    const prev=store[d-1];
     const pw=2*d-1;
     const iRem=k+d-2,iAdd=k+d;
-    const rem=(iRem>=0&&iRem<pw)?prev[iRem]:-1073741824;
-    const add=(iAdd>=0&&iAdd<pw)?prev[iAdd]:-1073741824;
+    const dd=d-1;
+    const rem=(iRem>=0&&iRem<pw)?buf[si+dd*dd+iRem]:-1073741824;
+    const add=(iAdd>=0&&iAdd<pw)?buf[si+dd*dd+iAdd]:-1073741824;
     const canRemove=rem>-536870912&&rem+1<aLen;
     const canAdd=add>-536870912&&add-k<bLen;
     const byDel=canRemove?rem+1:-2147483647;
@@ -76,7 +76,7 @@ function editRuns(aid,bid){
     const snakeLen=x-preX;
     if(snakeLen>0)rev.push({kind:KEEP,count:snakeLen});
     rev.push({kind:op,count:1});
-    x=store[d-1][pk+(d-1)];
+    x=buf[si+dd*dd+pk+dd];
     k=pk;d--;
   }
   if(x>=0)rev.push({kind:KEEP,count:x+1});
@@ -146,4 +146,73 @@ export function diffPatch(input){
   return parts.join('');
 }
 
+function editRunsJS(aid,bid){
+  const aLen=aid.length,bLen=bid.length;
+  if(aLen===0&&bLen===0)return[];
+  if(aLen===0)return[{kind:INSERT,count:bLen}];
+  if(bLen===0)return[{kind:DELETE,count:aLen}];
+  const maxEdit=aLen+bLen;
+  const store=[];
+  let x0=-1,y0=-1;
+  while(x0+1<aLen&&y0+1<bLen&&aid[x0+1]===bid[y0+1]){x0++;y0++;}
+  const d0=new Int32Array(1);d0[0]=x0;store.push(d0);
+  if(x0+1>=aLen&&y0+1>=bLen)return[{kind:KEEP,count:x0+1}];
+  let finalD=-1,finalK=0;
+  const NEG=-1073741824;
+  outer:
+  for(let d=1;d<=maxEdit;d++){
+    const width=2*d+1;
+    const cur=new Int32Array(width);
+    const prev=store[d-1];
+    const pw=width-2;
+    for(let k=-d;k<=d;k+=2){
+      const iRem=k+d-2,iAdd=k+d;
+      const rem=(iRem>=0&&iRem<pw)?prev[iRem]:NEG;
+      const add=(iAdd>=0&&iAdd<pw)?prev[iAdd]:NEG;
+      const canRemove=rem>NEG/2&&rem+1<aLen;
+      const canAdd=add>NEG/2&&add-k<bLen;
+      if(!canRemove&&!canAdd){cur[k+d]=NEG;continue;}
+      const byDel=canRemove?rem+1:-2147483647;
+      const byIns=canAdd?add:-2147483647;
+      let x;
+      if(byDel>=byIns)x=rem+1;else x=add;
+      let y=x-k;
+      while(x+1<aLen&&y+1<bLen&&aid[x+1]===bid[y+1]){x++;y++;}
+      cur[k+d]=x;
+      if(x+1>=aLen&&y+1>=bLen){finalD=d;finalK=k;store.push(cur);break outer;}
+    }
+    if(finalD<0)store.push(cur);
+  }
+  if(finalD<0)throw new Error('search ended without reaching both ends');
+  const rev=[];
+  let d=finalD,k=finalK;
+  let x=store[d][k+d];
+  while(d>0){
+    const prev=store[d-1];
+    const pw=2*d-1;
+    const iRem=k+d-2,iAdd=k+d;
+    const rem=(iRem>=0&&iRem<pw)?prev[iRem]:-1073741824;
+    const add=(iAdd>=0&&iAdd<pw)?prev[iAdd]:-1073741824;
+    const canRemove=rem>-536870912&&rem+1<aLen;
+    const canAdd=add>-536870912&&add-k<bLen;
+    const byDel=canRemove?rem+1:-2147483647;
+    const byIns=canAdd?add:-2147483647;
+    let preX,op,pk;
+    if(byDel>=byIns){op=DELETE;preX=rem+1;pk=k-1;}else{op=INSERT;preX=add;pk=k+1;}
+    const snakeLen=x-preX;
+    if(snakeLen>0)rev.push({kind:KEEP,count:snakeLen});
+    rev.push({kind:op,count:1});
+    x=store[d-1][pk+(d-1)];
+    k=pk;d--;
+  }
+  if(x>=0)rev.push({kind:KEEP,count:x+1});
+  const runs=[];
+  for(let i=rev.length-1;i>=0;i--){
+    const r=rev[i];const last=runs[runs.length-1];
+    if(last&&last.kind===r.kind)last.count+=r.count;else runs.push({kind:r.kind,count:r.count});
+  }
+  return runs;
+}
+
 export function run(input){return diffPatch(input);}
+
